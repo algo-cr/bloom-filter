@@ -72,12 +72,12 @@ module BloomFilter
 
     @[AlwaysInline]
     private def block_index(hash : UInt64) : Int32
-      (((hash >> 32) &* @num_blocks.to_u64) >> 32).to_i32
+      (((hash >> 32) &* @num_blocks.to_u32!.to_u64) >> 32).to_i32!
     end
 
     @[AlwaysInline]
     def add_hash(hash : UInt64) : Nil
-      base = block_index(hash) * WORDS_PER_BLK
+      base = block_index(hash) << 3
       key = hash.to_u32!
       ptr = @words.to_unsafe + base
       {% for i in 0...8 %}
@@ -85,22 +85,27 @@ module BloomFilter
       {% end %}
     end
 
+    @[AlwaysInline]
     def add(bytes : Bytes) : Nil
       add_hash(SplitBlock.xxhash64(bytes))
     end
 
+    @[AlwaysInline]
     def add(value : String) : Nil
       add(value.to_slice)
     end
 
+    @[AlwaysInline]
     def add(value : Int64) : Nil
       add_hash(SplitBlock.xxhash64_u64(value.to_u64!))
     end
 
+    @[AlwaysInline]
     def add(value : UInt64) : Nil
       add_hash(SplitBlock.xxhash64_u64(value))
     end
 
+    @[AlwaysInline]
     def add(value : Float64) : Nil
       add_hash(SplitBlock.xxhash64_u64(value.unsafe_as(UInt64)))
     end
@@ -110,33 +115,47 @@ module BloomFilter
       add(Bytes.new(pointerof(v), 1))
     end
 
+    # Branchless 8-lane block probe: all 8 words live in a single 32-byte block,
+    # so checking `(~ptr[i] & mask[i])` across all 8 lanes avoids branch
+    # mispredictions on misses and enables NEON/SLP vectorization.
     @[AlwaysInline]
     def includes_hash?(hash : UInt64) : Bool
-      base = block_index(hash) * WORDS_PER_BLK
+      base = block_index(hash) << 3
       key = hash.to_u32!
       ptr = @words.to_unsafe + base
-      {% for i in 0...8 %}
-        return false if (ptr[{{i}}] & (1_u32 << ((key &* SALT[{{i}}]) >> 27))) == 0_u32
-      {% end %}
-      true
+      missing =
+        ((~ptr[0]) & (1_u32 << ((key &* SALT[0]) >> 27))) |
+          ((~ptr[1]) & (1_u32 << ((key &* SALT[1]) >> 27))) |
+          ((~ptr[2]) & (1_u32 << ((key &* SALT[2]) >> 27))) |
+          ((~ptr[3]) & (1_u32 << ((key &* SALT[3]) >> 27))) |
+          ((~ptr[4]) & (1_u32 << ((key &* SALT[4]) >> 27))) |
+          ((~ptr[5]) & (1_u32 << ((key &* SALT[5]) >> 27))) |
+          ((~ptr[6]) & (1_u32 << ((key &* SALT[6]) >> 27))) |
+          ((~ptr[7]) & (1_u32 << ((key &* SALT[7]) >> 27)))
+      missing == 0_u32
     end
 
+    @[AlwaysInline]
     def includes?(bytes : Bytes) : Bool
       includes_hash?(SplitBlock.xxhash64(bytes))
     end
 
+    @[AlwaysInline]
     def includes?(value : String) : Bool
       includes?(value.to_slice)
     end
 
+    @[AlwaysInline]
     def includes?(value : Int64) : Bool
       includes_hash?(SplitBlock.xxhash64_u64(value.to_u64!))
     end
 
+    @[AlwaysInline]
     def includes?(value : UInt64) : Bool
       includes_hash?(SplitBlock.xxhash64_u64(value))
     end
 
+    @[AlwaysInline]
     def includes?(value : Float64) : Bool
       includes_hash?(SplitBlock.xxhash64_u64(value.unsafe_as(UInt64)))
     end
@@ -150,8 +169,13 @@ module BloomFilter
       unless @num_blocks == other.num_blocks
         raise ArgumentError.new("Cannot merge SplitBlockBloomFilter of #{other.num_blocks} blocks into #{@num_blocks} blocks")
       end
-      @words.size.times do |i|
-        @words[i] |= other.words[i]
+      n = @words.size
+      dst = @words.to_unsafe
+      src = other.words.to_unsafe
+      i = 0
+      while i < n
+        dst[i] |= src[i]
+        i += 1
       end
       self
     end
@@ -175,10 +199,15 @@ module BloomFilter
     # Returns the raw little-endian 32-byte-aligned block payload matching the
     # Apache Parquet Split-Block Bloom Filter bitset format.
     def raw_bytes : Bytes
-      buf = Bytes.new(byte_size)
-      @words.each_with_index do |w, i|
-        IO::ByteFormat::LittleEndian.encode(w, buf[i * 4, 4])
-      end
+      bsize = byte_size
+      buf = Bytes.new(bsize)
+      {% if flag?(:big_endian) %}
+        @words.each_with_index do |w, i|
+          IO::ByteFormat::LittleEndian.encode(w, buf[i * 4, 4])
+        end
+      {% else %}
+        Intrinsics.memcpy(buf.to_unsafe.as(Void*), @words.to_unsafe.as(Void*), bsize.to_u64!, false)
+      {% end %}
       buf
     end
 
@@ -188,20 +217,32 @@ module BloomFilter
         raise Error.new("Invalid SplitBlockBloomFilter raw byte length: #{bytes.size} (must be a positive multiple of #{BYTES_PER_BLK})")
       end
       num_blocks = bytes.size // BYTES_PER_BLK
-      words = Slice(UInt32).new(num_blocks * WORDS_PER_BLK) do |i|
-        IO::ByteFormat::LittleEndian.decode(UInt32, bytes[i * 4, 4])
-      end
+      word_count = num_blocks * WORDS_PER_BLK
+      words = {% if flag?(:big_endian) %}
+                Slice(UInt32).new(word_count) do |i|
+                  IO::ByteFormat::LittleEndian.decode(UInt32, bytes[i * 4, 4])
+                end
+              {% else %}
+                w = Slice(UInt32).new(Pointer(UInt32).malloc(word_count), word_count)
+                Intrinsics.memcpy(w.to_unsafe.as(Void*), bytes.to_unsafe.as(Void*), bytes.size.to_u64!, false)
+                w
+              {% end %}
       new(num_blocks, words)
     end
 
     # Framed binary encoding: `[MAGIC:u32][num_blocks:u32]([word:u32] * num_blocks * 8)`
     def serialize : Bytes
-      buf = Bytes.new(HEADER_SIZE + byte_size)
+      bsize = byte_size
+      buf = Bytes.new(HEADER_SIZE + bsize)
       IO::ByteFormat::LittleEndian.encode(MAGIC, buf[0, 4])
       IO::ByteFormat::LittleEndian.encode(@num_blocks.to_u32, buf[4, 4])
-      @words.each_with_index do |w, i|
-        IO::ByteFormat::LittleEndian.encode(w, buf[HEADER_SIZE + i * 4, 4])
-      end
+      {% if flag?(:big_endian) %}
+        @words.each_with_index do |w, i|
+          IO::ByteFormat::LittleEndian.encode(w, buf[HEADER_SIZE + i * 4, 4])
+        end
+      {% else %}
+        Intrinsics.memcpy((buf.to_unsafe + HEADER_SIZE).as(Void*), @words.to_unsafe.as(Void*), bsize.to_u64!, false)
+      {% end %}
       buf
     end
 
@@ -226,9 +267,16 @@ module BloomFilter
         raise Error.new("SplitBlockBloomFilter exceeds maximum size")
       end
 
-      words = Slice(UInt32).new(word_count.to_i32) do |i|
-        IO::ByteFormat::LittleEndian.decode(UInt32, bytes[HEADER_SIZE + i * 4, 4])
-      end
+      wc = word_count.to_i32
+      words = {% if flag?(:big_endian) %}
+                Slice(UInt32).new(wc) do |i|
+                  IO::ByteFormat::LittleEndian.decode(UInt32, bytes[HEADER_SIZE + i * 4, 4])
+                end
+              {% else %}
+                w = Slice(UInt32).new(Pointer(UInt32).malloc(wc), wc)
+                Intrinsics.memcpy(w.to_unsafe.as(Void*), (bytes.to_unsafe + HEADER_SIZE).as(Void*), (wc.to_u64 * 4_u64), false)
+                w
+              {% end %}
       new(num_blocks.to_i32, words)
     end
 
@@ -262,7 +310,7 @@ module BloomFilter
         h64 = seed &+ XXH_PRIME64_5
       end
 
-      h64 = h64 &+ len.to_u64
+      h64 = h64 &+ len.to_u64!
 
       while p + 8 <= len
         k1 = xxh_round(0_u64, xxh_read_u64_le(ptr, p))
@@ -332,22 +380,34 @@ module BloomFilter
 
     @[AlwaysInline]
     private def self.xxh_read_u64_le(ptr : Pointer(UInt8), off : Int32) : UInt64
-      ptr[off].to_u64 |
-        (ptr[off + 1].to_u64 << 8) |
-        (ptr[off + 2].to_u64 << 16) |
-        (ptr[off + 3].to_u64 << 24) |
-        (ptr[off + 4].to_u64 << 32) |
-        (ptr[off + 5].to_u64 << 40) |
-        (ptr[off + 6].to_u64 << 48) |
-        (ptr[off + 7].to_u64 << 56)
+      {% if flag?(:big_endian) %}
+        ptr[off].to_u64 |
+          (ptr[off + 1].to_u64 << 8) |
+          (ptr[off + 2].to_u64 << 16) |
+          (ptr[off + 3].to_u64 << 24) |
+          (ptr[off + 4].to_u64 << 32) |
+          (ptr[off + 5].to_u64 << 40) |
+          (ptr[off + 6].to_u64 << 48) |
+          (ptr[off + 7].to_u64 << 56)
+      {% else %}
+        v = uninitialized UInt64
+        Intrinsics.memcpy(pointerof(v).as(Void*), (ptr + off).as(Void*), 8_u64, false)
+        v
+      {% end %}
     end
 
     @[AlwaysInline]
     private def self.xxh_read_u32_le(ptr : Pointer(UInt8), off : Int32) : UInt32
-      ptr[off].to_u32 |
-        (ptr[off + 1].to_u32 << 8) |
-        (ptr[off + 2].to_u32 << 16) |
-        (ptr[off + 3].to_u32 << 24)
+      {% if flag?(:big_endian) %}
+        ptr[off].to_u32 |
+          (ptr[off + 1].to_u32 << 8) |
+          (ptr[off + 2].to_u32 << 16) |
+          (ptr[off + 3].to_u32 << 24)
+      {% else %}
+        v = uninitialized UInt32
+        Intrinsics.memcpy(pointerof(v).as(Void*), (ptr + off).as(Void*), 4_u64, false)
+        v
+      {% end %}
     end
   end
 

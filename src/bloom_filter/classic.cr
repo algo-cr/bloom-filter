@@ -80,12 +80,14 @@ module BloomFilter
     end
 
     # Adds a byte-slice key to the filter.
+    @[AlwaysInline]
     def add(key : Bytes) : Nil
       h1, h2 = Filter.double_hash(key)
       add_hashes(h1, h2)
     end
 
     # Adds a UTF-8 string key to the filter.
+    @[AlwaysInline]
     def add(key : String) : Nil
       add(key.to_slice)
     end
@@ -94,12 +96,12 @@ module BloomFilter
     @[AlwaysInline]
     def add_hashes(h1 : UInt64, h2 : UInt64) : Nil
       ptr = @bits.to_unsafe
-      m = @num_bits.to_u128
+      m = @num_bits.to_u64!.to_u128
       h = h1
       i = 0
       k = @num_hashes
       while i < k
-        bit_idx = ((h.to_u128 &* m) >> 64).to_i32
+        bit_idx = ((h.to_u128 &* m) >> 64).to_i32!
         ptr[bit_idx >> 3] |= (1_u8 << (bit_idx & 7))
         h &+= h2
         i += 1
@@ -107,31 +109,36 @@ module BloomFilter
     end
 
     # Returns `false` if *key* is definitely absent; `true` if it may be present.
+    @[AlwaysInline]
     def might_contain?(key : Bytes) : Bool
       h1, h2 = Filter.double_hash(key)
       might_contain_hashes?(h1, h2)
     end
 
     # Returns `false` if *key* is definitely absent; `true` if it may be present.
+    @[AlwaysInline]
     def might_contain?(key : String) : Bool
       might_contain?(key.to_slice)
     end
 
     # Zero-allocation probe using precomputed `(h1, h2)` hashes from `Filter.double_hash`.
+    # Evaluates probes branchlessly to avoid branch misprediction stalls on misses
+    # while allowing out-of-order memory-level parallelism across bit probes.
     @[AlwaysInline]
     def might_contain_hashes?(h1 : UInt64, h2 : UInt64) : Bool
       ptr = @bits.to_unsafe
-      m = @num_bits.to_u128
+      m = @num_bits.to_u64!.to_u128
       h = h1
       i = 0
       k = @num_hashes
+      acc = 1_u8
       while i < k
-        bit_idx = ((h.to_u128 &* m) >> 64).to_i32
-        return false if (ptr[bit_idx >> 3] & (1_u8 << (bit_idx & 7))) == 0_u8
+        bit_idx = ((h.to_u128 &* m) >> 64).to_i32!
+        acc &= (ptr[bit_idx >> 3] >> (bit_idx & 7))
         h &+= h2
         i += 1
       end
-      true
+      acc != 0_u8
     end
 
     # Merges *other* into `self` via bitwise OR. Both filters must have identical
@@ -143,8 +150,13 @@ module BloomFilter
           "into Filter(num_bits=#{@num_bits}, num_hashes=#{@num_hashes})"
         )
       end
-      @bits.size.times do |i|
-        @bits[i] |= other.bits[i]
+      n = @bits.size
+      dst = @bits.to_unsafe
+      src = other.bits.to_unsafe
+      i = 0
+      while i < n
+        dst[i] |= src[i]
+        i += 1
       end
       self
     end
@@ -189,6 +201,24 @@ module BloomFilter
       new(num_bits_u32.to_i32, num_hashes, bits)
     end
 
+    @[AlwaysInline]
+    private def self.read_u64_le(ptr : Pointer(UInt8)) : UInt64
+      {% if flag?(:big_endian) %}
+        ptr[0].to_u64 |
+          (ptr[1].to_u64 << 8) |
+          (ptr[2].to_u64 << 16) |
+          (ptr[3].to_u64 << 24) |
+          (ptr[4].to_u64 << 32) |
+          (ptr[5].to_u64 << 40) |
+          (ptr[6].to_u64 << 48) |
+          (ptr[7].to_u64 << 56)
+      {% else %}
+        v = uninitialized UInt64
+        Intrinsics.memcpy(pointerof(v).as(Void*), ptr.as(Void*), 8_u64, false)
+        v
+      {% end %}
+    end
+
     # Computes two independent 64-bit hashes:
     # - `h1`: 64-bit FNV-1a finalized with SplitMix64 avalanche
     # - `h2`: 64-bit Murmur-style mix finalized with MurmurHash3 fmix64 (forced odd)
@@ -196,20 +226,15 @@ module BloomFilter
     def self.double_hash(key : Bytes) : {UInt64, UInt64}
       ptr = key.to_unsafe
       len = key.size
+      len_u64 = len.to_u64!
 
       h1 = 0xcbf29ce484222325_u64
-      h2 = 0x9e3779b97f4a7c15_u64 ^ len.to_u64
+      h2 = 0x9e3779b97f4a7c15_u64 ^ len_u64
 
       i = 0
-      while i + 8 <= len
-        word = ptr[i].to_u64 |
-               (ptr[i + 1].to_u64 << 8) |
-               (ptr[i + 2].to_u64 << 16) |
-               (ptr[i + 3].to_u64 << 24) |
-               (ptr[i + 4].to_u64 << 32) |
-               (ptr[i + 5].to_u64 << 40) |
-               (ptr[i + 6].to_u64 << 48) |
-               (ptr[i + 7].to_u64 << 56)
+      limit = len - 8
+      while i <= limit
+        word = read_u64_le(ptr + i)
         h1 = (h1 ^ word) &* 0x100000001b3_u64
 
         k = word &* 0x87c37b91114253d5_u64
@@ -236,7 +261,7 @@ module BloomFilter
       h1 ^= h1 >> 31
 
       # MurmurHash3 fmix64 finalizer for h2
-      h2 ^= len.to_u64
+      h2 ^= len_u64
       h2 ^= h2 >> 33
       h2 &*= 0xff51afd7ed558ccd_u64
       h2 ^= h2 >> 33
