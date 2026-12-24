@@ -5,12 +5,31 @@ module BloomFilter
   #
   # Each block is 8 contiguous 32-bit words (32 bytes), so every insert and
   # membership probe touches at most one CPU cache line.
+  #
+  # ```
+  # sb = BloomFilter::SplitBlock.from_capacity(10_000, false_positive_rate: 0.01)
+  # sb.add("user-123")
+  # sb.add(42_u64)
+  # sb.includes?("user-123") # => true
+  #
+  # raw = sb.raw_bytes
+  # restored = BloomFilter::SplitBlock.from_raw_bytes(raw)
+  # ```
   class SplitBlock
-    MAGIC         = 0x5342_4231_u32 # "SBB1"
-    HEADER_SIZE   =               8
-    WORDS_PER_BLK =               8
-    BYTES_PER_BLK =              32
-    BITS_PER_BLK  =             256
+    # Little-endian 4-byte framed serialization magic (`"SBB1"`).
+    MAGIC = 0x5342_4231_u32
+
+    # Framed serialization header size in bytes (`magic + num_blocks`).
+    HEADER_SIZE = 8
+
+    # Number of 32-bit words per 256-bit block.
+    WORDS_PER_BLK = 8
+
+    # Number of bytes per 256-bit block.
+    BYTES_PER_BLK = 32
+
+    # Number of bits per block.
+    BITS_PER_BLK = 256
 
     # Standard 8 odd salt constants from the Split-Block Bloom Filter specification.
     SALT = StaticArray[
@@ -24,9 +43,15 @@ module BloomFilter
     private XXH_PRIME64_4 = 0x85EBCA77C2B2AE63_u64
     private XXH_PRIME64_5 = 0x27D4EB2F165667C5_u64
 
+    # Number of 256-bit blocks in this filter.
     getter num_blocks : Int32
+
+    # Underlying 32-bit word slice of length `num_blocks * WORDS_PER_BLK`.
     getter words : Slice(UInt32)
 
+    # Creates a `SplitBlock` with *num_blocks* 256-bit blocks, optionally
+    # backed by an existing *words* slice of length `num_blocks * WORDS_PER_BLK`.
+    # Raises `ArgumentError` on invalid block counts or mismatched *words*.
     def initialize(@num_blocks : Int32, words : Slice(UInt32)? = nil)
       raise ArgumentError.new("SplitBlockBloomFilter num_blocks must be > 0") if @num_blocks <= 0
       word_count = @num_blocks.to_i64 * WORDS_PER_BLK
@@ -62,10 +87,12 @@ module BloomFilter
       new(blocks)
     end
 
+    # Size of the underlying block bitset in bytes (`num_blocks * 32`).
     def byte_size : Int32
       @num_blocks * BYTES_PER_BLK
     end
 
+    # Size of the underlying block bitset in bits (`num_blocks * 256`).
     def bit_size : Int64
       @num_blocks.to_i64 * BITS_PER_BLK
     end
@@ -75,6 +102,7 @@ module BloomFilter
       (((hash >> 32) &* @num_blocks.to_u32!.to_u64) >> 32).to_i32!
     end
 
+    # Inserts a precomputed 64-bit *hash* directly into its target 256-bit block.
     @[AlwaysInline]
     def add_hash(hash : UInt64) : Nil
       base = block_index(hash) << 3
@@ -85,31 +113,37 @@ module BloomFilter
       {% end %}
     end
 
+    # Hashes *bytes* with XXH64 and inserts it into the filter.
     @[AlwaysInline]
     def add(bytes : Bytes) : Nil
       add_hash(SplitBlock.xxhash64(bytes))
     end
 
+    # Hashes *value*'s UTF-8 bytes with XXH64 and inserts it into the filter.
     @[AlwaysInline]
     def add(value : String) : Nil
       add(value.to_slice)
     end
 
+    # Hashes a 64-bit signed integer with XXH64 and inserts it into the filter.
     @[AlwaysInline]
     def add(value : Int64) : Nil
       add_hash(SplitBlock.xxhash64_u64(value.to_u64!))
     end
 
+    # Hashes a 64-bit unsigned integer with XXH64 and inserts it into the filter.
     @[AlwaysInline]
     def add(value : UInt64) : Nil
       add_hash(SplitBlock.xxhash64_u64(value))
     end
 
+    # Hashes a 64-bit IEEE-754 float (bit pattern) with XXH64 and inserts it into the filter.
     @[AlwaysInline]
     def add(value : Float64) : Nil
       add_hash(SplitBlock.xxhash64_u64(value.unsafe_as(UInt64)))
     end
 
+    # Hashes a boolean (`1_u8` or `0_u8`) with XXH64 and inserts it into the filter.
     def add(value : Bool) : Nil
       v = value ? 1_u8 : 0_u8
       add(Bytes.new(pointerof(v), 1))
@@ -135,36 +169,44 @@ module BloomFilter
       missing == 0_u32
     end
 
+    # Returns `false` if *bytes* is definitely absent; `true` if it may be present.
     @[AlwaysInline]
     def includes?(bytes : Bytes) : Bool
       includes_hash?(SplitBlock.xxhash64(bytes))
     end
 
+    # Returns `false` if *value* is definitely absent; `true` if it may be present.
     @[AlwaysInline]
     def includes?(value : String) : Bool
       includes?(value.to_slice)
     end
 
+    # Returns `false` if *value* is definitely absent; `true` if it may be present.
     @[AlwaysInline]
     def includes?(value : Int64) : Bool
       includes_hash?(SplitBlock.xxhash64_u64(value.to_u64!))
     end
 
+    # Returns `false` if *value* is definitely absent; `true` if it may be present.
     @[AlwaysInline]
     def includes?(value : UInt64) : Bool
       includes_hash?(SplitBlock.xxhash64_u64(value))
     end
 
+    # Returns `false` if *value* is definitely absent; `true` if it may be present.
     @[AlwaysInline]
     def includes?(value : Float64) : Bool
       includes_hash?(SplitBlock.xxhash64_u64(value.unsafe_as(UInt64)))
     end
 
+    # Returns `false` if *value* is definitely absent; `true` if it may be present.
     def includes?(value : Bool) : Bool
       v = value ? 1_u8 : 0_u8
       includes?(Bytes.new(pointerof(v), 1))
     end
 
+    # Merges *other* into `self` in-place via bitwise OR and returns `self`.
+    # Raises `ArgumentError` if block counts differ.
     def merge(other : SplitBlock) : self
       unless @num_blocks == other.num_blocks
         raise ArgumentError.new("Cannot merge SplitBlockBloomFilter of #{other.num_blocks} blocks into #{@num_blocks} blocks")
@@ -180,18 +222,22 @@ module BloomFilter
       self
     end
 
+    # Resets all block words in the filter to zero.
     def clear : Nil
       @words.fill(0_u32)
     end
 
+    # Returns `true` if no bits are set in any block.
     def empty? : Bool
       @words.all?(&.==(0_u32))
     end
 
+    # Returns a deep copy of this filter.
     def dup : SplitBlock
       SplitBlock.new(@num_blocks, @words.dup)
     end
 
+    # Returns `true` if *other* has the same block count and identical words.
     def ==(other : SplitBlock) : Bool
       @num_blocks == other.num_blocks && @words == other.words
     end
@@ -246,6 +292,8 @@ module BloomFilter
       buf
     end
 
+    # Deserializes a framed `"SBB1"` binary payload produced by `#serialize`.
+    # Raises `BloomFilter::Error` on truncated, corrupted, or invalid payloads.
     def self.deserialize(bytes : Bytes) : SplitBlock
       if bytes.size < HEADER_SIZE
         raise Error.new("Truncated SplitBlockBloomFilter payload: expected at least #{HEADER_SIZE} bytes, got #{bytes.size}")
@@ -411,5 +459,6 @@ module BloomFilter
     end
   end
 
+  # Ergonomic alias for `BloomFilter::SplitBlock`.
   alias SplitBlockBloomFilter = SplitBlock
 end

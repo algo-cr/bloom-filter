@@ -1,6 +1,25 @@
 require "math"
 
+# Zero-dependency, pure-Crystal Bloom filter implementations:
+#
+# - `BloomFilter::Filter` — classic Kirsch-Mitzenmacher double-hashed bit-array
+#   Bloom filter.
+# - `BloomFilter::SplitBlock` (alias `BloomFilter::SplitBlockBloomFilter`) —
+#   cache-line-aligned 256-bit Apache Parquet-compatible Split-Block Bloom Filter.
+#
+# ```
+# require "bloom-filter"
+#
+# bf = BloomFilter::Filter.from_capacity(10_000, false_positive_rate: 0.01)
+# bf.add("key-42")
+# bf.might_contain?("key-42") # => true
+#
+# sb = BloomFilter::SplitBlock.from_capacity(10_000, false_positive_rate: 0.01)
+# sb.add("user-123")
+# sb.includes?("user-123") # => true
+# ```
 module BloomFilter
+  # Current shard version.
   VERSION = "0.1.0"
 end
 

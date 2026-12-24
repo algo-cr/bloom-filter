@@ -7,15 +7,37 @@ module BloomFilter
   #
   # Wire format (`#to_bytes` / `.from_bytes`):
   # `[num_hashes:u8][num_bits:u32 LE][byte_len:u32 LE][bitset:byte_len bytes]`
+  #
+  # ```
+  # keys = (0...1_000).map { |i| "key-#{i}".to_slice }
+  # bf = BloomFilter::Filter.build(keys, bits_per_key: 10)
+  # bf.might_contain?("key-42") # => true
+  #
+  # h1, h2 = BloomFilter::Filter.double_hash("key-42")
+  # bf.might_contain_hashes?(h1, h2) # => true
+  # ```
   class Filter
+    # Default bit budget per expected key (~0.82% false-positive rate).
     DEFAULT_BITS_PER_KEY = 10
-    MIN_BITS             = 64
-    HEADER_SIZE          =  9 # num_hashes (1) + num_bits (4) + byte_len (4)
 
+    # Minimum allocated bitset width in bits (8 bytes).
+    MIN_BITS = 64
+
+    # Binary header size in bytes (`num_hashes` + `num_bits` + `byte_len`).
+    HEADER_SIZE = 9 # num_hashes (1) + num_bits (4) + byte_len (4)
+
+    # Total number of bits in the filter.
     getter num_bits : Int32
+
+    # Number of double-hashed bit probes per key.
     getter num_hashes : Int32
+
+    # Raw underlying bitset bytes.
     getter bits : Bytes
 
+    # Creates an empty `Filter` sized for *expected_keys* using *bits_per_key*
+    # bits per key. Raises `ArgumentError` if `bits_per_key < 1` or the
+    # resulting bit count overflows `Int32`.
     def initialize(expected_keys : Int32 = 1024, bits_per_key : Int32 = DEFAULT_BITS_PER_KEY)
       raise ArgumentError.new("bits_per_key must be >= 1, got #{bits_per_key}") if bits_per_key < 1
       keys = Math.max(1, expected_keys)
@@ -29,6 +51,7 @@ module BloomFilter
       @bits = Bytes.new(@num_bits // 8, 0_u8)
     end
 
+    # :nodoc:
     protected def initialize(@num_bits : Int32, @num_hashes : Int32, @bits : Bytes)
     end
 
@@ -75,6 +98,7 @@ module BloomFilter
       Filter.new(@num_bits, @num_hashes, @bits.dup)
     end
 
+    # Returns `true` if *other* has identical parameters and bitset contents.
     def ==(other : Filter) : Bool
       @num_bits == other.num_bits && @num_hashes == other.num_hashes && @bits == other.bits
     end

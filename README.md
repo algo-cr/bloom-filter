@@ -15,6 +15,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   bloom-filter:
     github: algo-cr/bloom-filter
+    branch: main
 ```
 
 Requires Crystal `>= 1.22.0` and has zero third-party dependencies.
