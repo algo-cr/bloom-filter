@@ -20,7 +20,7 @@ require "math"
 # ```
 module BloomFilter
   # Current shard version.
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 end
 
 require "./bloom_filter/errors"
