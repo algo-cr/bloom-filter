@@ -1,12 +1,12 @@
 name: bloom-filter
-version: 1.0.0
+version: 1.1.0
 authors:
   - Stephen Belanger
 
 description: |
   Zero-dependency, pure-Crystal Bloom filters: classic Kirsch-Mitzenmacher
-  double-hashed bit-array BloomFilter::Filter and cache-line-aligned 256-bit
-  Parquet-compatible BloomFilter::SplitBlock.
+  double-hashed bit-array BloomFilter::Filter, auto-growing BloomFilter::Scalable,
+  and cache-line-aligned 256-bit Parquet-compatible BloomFilter::SplitBlock.
 
 homepage: https://github.com/algo-cr/bloom-filter
 repository: https://github.com/algo-cr/bloom-filter

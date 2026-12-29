@@ -152,4 +152,26 @@ results << BenchHarness.run("split_block_probe_miss_100k", n.to_f64 / 1_000_000.
   hits
 end
 
+# 3. BloomFilter::Scalable (auto-growing chain of Filter layers)
+results << BenchHarness.run("scalable_insert_100k", n.to_f64 / 1_000_000.0, "M items/s") do
+  sbf = BloomFilter::Scalable.new(initial_capacity: 10_000, false_positive_rate: 0.01)
+  present_keys.each { |k| sbf.add(k) }
+  sbf.count.to_u64
+end
+
+sbf_built = BloomFilter::Scalable.new(initial_capacity: 10_000, false_positive_rate: 0.01)
+present_keys.each { |k| sbf_built.add(k) }
+
+results << BenchHarness.run("scalable_probe_hit_100k", n.to_f64 / 1_000_000.0, "M queries/s") do
+  hits = 0_u64
+  present_keys.each { |k| hits &+= 1_u64 if sbf_built.might_contain?(k) }
+  hits
+end
+
+results << BenchHarness.run("scalable_probe_miss_100k", n.to_f64 / 1_000_000.0, "M queries/s") do
+  hits = 0_u64
+  absent_keys.each { |k| hits &+= 1_u64 if sbf_built.might_contain?(k) }
+  hits
+end
+
 BenchHarness.emit("bloom-filter", results, json_mode)

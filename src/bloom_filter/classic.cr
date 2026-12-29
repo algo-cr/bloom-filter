@@ -132,6 +132,32 @@ module BloomFilter
       end
     end
 
+    # Zero-allocation insert using precomputed `(h1, h2)` hashes.
+    # Returns `true` if at least one bit flipped from `0` to `1` (the key was
+    # definitely not present before), or `false` if all bits were already set.
+    @[AlwaysInline]
+    def add_hashes?(h1 : UInt64, h2 : UInt64) : Bool
+      ptr = @bits.to_unsafe
+      m = @num_bits.to_u64!.to_u128
+      h = h1
+      i = 0
+      k = @num_hashes
+      newly_set = false
+      while i < k
+        bit_idx = ((h.to_u128 &* m) >> 64).to_i32!
+        byte_idx = bit_idx >> 3
+        mask = 1_u8 << (bit_idx & 7)
+        b = ptr[byte_idx]
+        if (b & mask) == 0_u8
+          ptr[byte_idx] = b | mask
+          newly_set = true
+        end
+        h &+= h2
+        i += 1
+      end
+      newly_set
+    end
+
     # Returns `false` if *key* is definitely absent; `true` if it may be present.
     @[AlwaysInline]
     def might_contain?(key : Bytes) : Bool
